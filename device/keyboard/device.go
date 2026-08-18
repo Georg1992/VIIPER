@@ -3,8 +3,10 @@ package keyboard
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Alia5/VIIPER/device"
 	"github.com/Alia5/VIIPER/usb"
@@ -15,8 +17,11 @@ import (
 // Keyboard implements the Device interface for a full HID keyboard with LED support.
 type Keyboard struct {
 	tick        uint64
-	inputCh     chan InputState
 	stateMu     sync.Mutex
+	poll        *sync.Cond
+	gen         uint64
+	sent        uint64
+	current     InputState
 	ledState    uint8
 	ledCallback func(LEDState)
 	descriptor  usb.Descriptor
@@ -27,6 +32,7 @@ func New(o *device.CreateOptions) (*Keyboard, error) {
 	d := &Keyboard{
 		descriptor: defaultDescriptor,
 	}
+	d.poll = sync.NewCond(&d.stateMu)
 	if o != nil {
 		if o.IDVendor != nil {
 			d.descriptor.Device.IDVendor = *o.IDVendor
@@ -35,8 +41,6 @@ func New(o *device.CreateOptions) (*Keyboard, error) {
 			d.descriptor.Device.IDProduct = *o.IDProduct
 		}
 	}
-	d.inputCh = make(chan InputState, 1)
-	d.inputCh <- *NewInputState()
 	return d, nil
 }
 
@@ -58,27 +62,51 @@ func (k *Keyboard) GetLEDState() LEDState {
 	}
 }
 
-// UpdateInputState updates the device's current input state (thread-safe).
-func (k *Keyboard) UpdateInputState(state InputState) {
-	select {
-	case <-k.inputCh:
-	default:
+// UpdateInputState sets the current key bitmap. Every USB poll returns this
+// state, the same way a physical keyboard presents keys it is holding.
+func (k *Keyboard) UpdateInputState(state InputState) uint64 {
+	k.stateMu.Lock()
+	k.current = state
+	k.gen++
+	g := k.gen
+	k.stateMu.Unlock()
+	return g
+}
+
+// WaitPolled blocks until the host has IN-polled at least generation gen.
+func (k *Keyboard) WaitPolled(gen uint64, timeout time.Duration) error {
+	timer := time.AfterFunc(timeout, func() {
+		k.stateMu.Lock()
+		k.poll.Broadcast()
+		k.stateMu.Unlock()
+	})
+	defer timer.Stop()
+
+	deadline := time.Now().Add(timeout)
+	k.stateMu.Lock()
+	defer k.stateMu.Unlock()
+	for k.sent < gen {
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("keyboard usb poll timeout")
+		}
+		k.poll.Wait()
 	}
-	k.inputCh <- state
+	return nil
 }
 
 // HandleTransfer implements interrupt IN/OUT for Keyboard.
 func (k *Keyboard) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out []byte) []byte {
+	_ = ctx
 	if dir == usbip.DirIn {
 		switch ep {
 		case 1: // 0x81 - keyboard input reports
 			atomic.AddUint64(&k.tick, 1)
-			select {
-			case <-ctx.Done():
-				return nil
-			case st := <-k.inputCh:
-				return st.BuildReport()
-			}
+			k.stateMu.Lock()
+			st := k.current
+			k.sent = k.gen
+			k.poll.Broadcast()
+			k.stateMu.Unlock()
+			return st.BuildReport()
 		default:
 			return nil
 		}

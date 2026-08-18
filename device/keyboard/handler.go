@@ -5,10 +5,19 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/Alia5/VIIPER/device"
 	"github.com/Alia5/VIIPER/internal/server/api"
 	"github.com/Alia5/VIIPER/usb"
+)
+
+// streamPollAck is written after the USB host IN-polls the last key state.
+// Bit 7 is set so it cannot be a keyboard LED byte (bits 0-4).
+const (
+	streamPollAck     byte          = 0x80
+	usbPollAckTimeout               = 500 * time.Millisecond
 )
 
 func init() {
@@ -29,7 +38,7 @@ func (h *handler) StreamHandler() api.StreamHandlerFunc {
 			return fmt.Errorf("device is not keyboard")
 		}
 
-		// Set LED callback to write LED state to client
+		var outMu sync.Mutex
 		kdev.SetLEDCallback(func(led LEDState) {
 			ledByte := uint8(0)
 			if led.NumLock {
@@ -47,7 +56,10 @@ func (h *handler) StreamHandler() api.StreamHandlerFunc {
 			if led.Kana {
 				ledByte |= LEDKana
 			}
-			if _, err := conn.Write([]byte{ledByte}); err != nil {
+			outMu.Lock()
+			_, err := conn.Write([]byte{ledByte})
+			outMu.Unlock()
+			if err != nil {
 				logger.Warn("failed to write LED state", "error", err)
 			}
 		})
@@ -81,7 +93,16 @@ func (h *handler) StreamHandler() api.StreamHandlerFunc {
 				return fmt.Errorf("unmarshal input state: %w", err)
 			}
 
-			kdev.UpdateInputState(state)
+			gen := kdev.UpdateInputState(state)
+			if err := kdev.WaitPolled(gen, usbPollAckTimeout); err != nil {
+				return err
+			}
+			outMu.Lock()
+			_, err := conn.Write([]byte{streamPollAck})
+			outMu.Unlock()
+			if err != nil {
+				return fmt.Errorf("write poll ack: %w", err)
+			}
 		}
 	}
 }

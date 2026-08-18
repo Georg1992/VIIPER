@@ -5,10 +5,16 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"time"
 
 	"github.com/Alia5/VIIPER/device"
 	"github.com/Alia5/VIIPER/internal/server/api"
 	"github.com/Alia5/VIIPER/usb"
+)
+
+const (
+	streamPollAck     byte          = 0x80
+	usbPollAckTimeout               = 500 * time.Millisecond
 )
 
 func init() {
@@ -43,7 +49,13 @@ func (h *handler) StreamHandler() api.StreamHandlerFunc {
 			if err := state.UnmarshalBinary(buf); err != nil {
 				return fmt.Errorf("unmarshal input state: %w", err)
 			}
-			mdev.UpdateInputState(state)
+			gen := mdev.UpdateInputState(state)
+			if err := mdev.WaitPolled(gen, usbPollAckTimeout); err != nil {
+				return err
+			}
+			if _, err := conn.Write([]byte{streamPollAck}); err != nil {
+				return fmt.Errorf("write poll ack: %w", err)
+			}
 		}
 	}
 }

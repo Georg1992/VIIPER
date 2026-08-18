@@ -114,6 +114,13 @@ func TestInputReports(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tc.expectedReport, got)
+			_ = stream.SetReadDeadline(time.Now().Add(750 * time.Millisecond))
+			var ack [1]byte
+			_, err = io.ReadFull(stream, ack[:])
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, viiperclient.StreamPollAck, ack[0])
 		})
 	}
 }

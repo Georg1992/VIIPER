@@ -3,7 +3,10 @@ package mouse
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Alia5/VIIPER/device"
 	"github.com/Alia5/VIIPER/usb"
@@ -15,7 +18,11 @@ import (
 // with vertical and horizontal wheels.
 type Mouse struct {
 	tick       uint64
-	inputCh    chan InputState
+	stateMu    sync.Mutex
+	poll       *sync.Cond
+	gen        uint64
+	sent       uint64
+	current    InputState
 	descriptor usb.Descriptor
 }
 
@@ -24,6 +31,7 @@ func New(o *device.CreateOptions) (*Mouse, error) {
 	d := &Mouse{
 		descriptor: defaultDescriptor,
 	}
+	d.poll = sync.NewCond(&d.stateMu)
 	if o != nil {
 		if o.IDVendor != nil {
 			d.descriptor.Device.IDVendor = *o.IDVendor
@@ -32,37 +40,53 @@ func New(o *device.CreateOptions) (*Mouse, error) {
 			d.descriptor.Device.IDProduct = *o.IDProduct
 		}
 	}
-	d.inputCh = make(chan InputState, 1)
-	d.inputCh <- *NewInputState()
 	return d, nil
 }
 
-func (m *Mouse) UpdateInputState(state InputState) {
-	select {
-	case <-m.inputCh:
-	default:
+// UpdateInputState sets the current buttons and motion. Every USB poll
+// returns this state, the same way a physical mouse presents the buttons
+// it is holding.
+func (m *Mouse) UpdateInputState(state InputState) uint64 {
+	m.stateMu.Lock()
+	m.current = state
+	m.gen++
+	g := m.gen
+	m.stateMu.Unlock()
+	return g
+}
+
+func (m *Mouse) WaitPolled(gen uint64, timeout time.Duration) error {
+	timer := time.AfterFunc(timeout, func() {
+		m.stateMu.Lock()
+		m.poll.Broadcast()
+		m.stateMu.Unlock()
+	})
+	defer timer.Stop()
+
+	deadline := time.Now().Add(timeout)
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	for m.sent < gen {
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("mouse usb poll timeout")
+		}
+		m.poll.Wait()
 	}
-	m.inputCh <- state
+	return nil
 }
 
 func (m *Mouse) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out []byte) []byte {
+	_ = ctx
 	if dir == usbip.DirIn {
 		switch ep {
 		case 1: // 0x81 - main input reports
 			atomic.AddUint64(&m.tick, 1)
-			select {
-			case <-ctx.Done():
-				return nil
-			case st := <-m.inputCh:
-				if st.DX != 0 || st.DY != 0 || st.Wheel != 0 || st.Pan != 0 {
-					zeroed := InputState{Buttons: st.Buttons}
-					select {
-					case m.inputCh <- zeroed:
-					default:
-					}
-				}
-				return st.BuildReport()
-			}
+			m.stateMu.Lock()
+			st := m.current
+			m.sent = m.gen
+			m.poll.Broadcast()
+			m.stateMu.Unlock()
+			return st.BuildReport()
 		default:
 			return nil
 		}

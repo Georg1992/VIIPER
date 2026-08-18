@@ -104,6 +104,11 @@ func (s *DeviceStream) Write(data []byte) (int, error) {
 	return s.conn.Write(data)
 }
 
+// StreamPollAck is written by keyboard/mouse stream handlers after the USB
+// host IN-polls the last input state. Bit 7 is set so it cannot be a
+// keyboard LED byte (bits 0-4).
+const StreamPollAck byte = 0x80
+
 // WriteBinary marshals and sends a BinaryMarshaler to the device stream.
 // This is the preferred way to send device input (e.g., xbox360.InputState, keyboard.InputState).
 func (s *DeviceStream) WriteBinary(v encoding.BinaryMarshaler) error {
@@ -116,6 +121,23 @@ func (s *DeviceStream) WriteBinary(v encoding.BinaryMarshaler) error {
 	}
 	_, err = s.conn.Write(data)
 	return err
+}
+
+// WriteBinaryWait writes input and blocks until that device's USB host has
+// IN-polled the new state. Keyboard LED bytes on the same stream are skipped.
+func (s *DeviceStream) WriteBinaryWait(v encoding.BinaryMarshaler) error {
+	if err := s.WriteBinary(v); err != nil {
+		return err
+	}
+	var b [1]byte
+	for {
+		if _, err := io.ReadFull(s.conn, b[:]); err != nil {
+			return fmt.Errorf("usb poll ack: %w", err)
+		}
+		if b[0]&StreamPollAck != 0 {
+			return nil
+		}
+	}
 }
 
 // Read receives raw bytes from the device stream (device → client feedback).
