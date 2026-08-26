@@ -69,6 +69,7 @@ func (k *Keyboard) UpdateInputState(state InputState) uint64 {
 	k.current = state
 	k.gen++
 	g := k.gen
+	k.poll.Broadcast()
 	k.stateMu.Unlock()
 	return g
 }
@@ -96,17 +97,10 @@ func (k *Keyboard) WaitPolled(gen uint64, timeout time.Duration) error {
 
 // HandleTransfer implements interrupt IN/OUT for Keyboard.
 func (k *Keyboard) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out []byte) []byte {
-	_ = ctx
 	if dir == usbip.DirIn {
 		switch ep {
 		case 1: // 0x81 - keyboard input reports
-			atomic.AddUint64(&k.tick, 1)
-			k.stateMu.Lock()
-			st := k.current
-			k.sent = k.gen
-			k.poll.Broadcast()
-			k.stateMu.Unlock()
-			return st.BuildReport()
+			return k.interruptIN(ctx)
 		default:
 			return nil
 		}
@@ -130,6 +124,29 @@ func (k *Keyboard) HandleTransfer(ctx context.Context, ep uint32, dir uint32, ou
 		}
 	}
 	return nil
+}
+
+// interruptIN blocks until the key state changes or ctx is done, then
+// returns the current report. Completing every IN immediately made
+// usbip-win2 resubmit as fast as the CPU allowed.
+func (k *Keyboard) interruptIN(ctx context.Context) []byte {
+	atomic.AddUint64(&k.tick, 1)
+	stop := context.AfterFunc(ctx, func() {
+		k.stateMu.Lock()
+		k.poll.Broadcast()
+		k.stateMu.Unlock()
+	})
+	defer stop()
+
+	k.stateMu.Lock()
+	defer k.stateMu.Unlock()
+	for k.gen == k.sent && ctx.Err() == nil {
+		k.poll.Wait()
+	}
+	st := k.current
+	k.sent = k.gen
+	k.poll.Broadcast()
+	return st.BuildReport()
 }
 
 // HID Report Descriptor for a full keyboard with 256-bit key bitmap and LED output.

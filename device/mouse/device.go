@@ -51,6 +51,7 @@ func (m *Mouse) UpdateInputState(state InputState) uint64 {
 	m.current = state
 	m.gen++
 	g := m.gen
+	m.poll.Broadcast()
 	m.stateMu.Unlock()
 	return g
 }
@@ -76,22 +77,38 @@ func (m *Mouse) WaitPolled(gen uint64, timeout time.Duration) error {
 }
 
 func (m *Mouse) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out []byte) []byte {
-	_ = ctx
 	if dir == usbip.DirIn {
 		switch ep {
 		case 1: // 0x81 - main input reports
-			atomic.AddUint64(&m.tick, 1)
-			m.stateMu.Lock()
-			st := m.current
-			m.sent = m.gen
-			m.poll.Broadcast()
-			m.stateMu.Unlock()
-			return st.BuildReport()
+			return m.interruptIN(ctx)
 		default:
 			return nil
 		}
 	}
 	return nil
+}
+
+// interruptIN blocks until the button/motion state changes or ctx is
+// done, then returns the current report. Completing every IN immediately
+// made usbip-win2 resubmit as fast as the CPU allowed.
+func (m *Mouse) interruptIN(ctx context.Context) []byte {
+	atomic.AddUint64(&m.tick, 1)
+	stop := context.AfterFunc(ctx, func() {
+		m.stateMu.Lock()
+		m.poll.Broadcast()
+		m.stateMu.Unlock()
+	})
+	defer stop()
+
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	for m.gen == m.sent && ctx.Err() == nil {
+		m.poll.Wait()
+	}
+	st := m.current
+	m.sent = m.gen
+	m.poll.Broadcast()
+	return st.BuildReport()
 }
 
 // HID Report Descriptor for a 5-button mouse with vertical and horizontal wheels.

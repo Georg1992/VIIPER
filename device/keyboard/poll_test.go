@@ -14,7 +14,9 @@ func TestHandleTransferReturnsIdleUntilUpdated(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	got := k.HandleTransfer(context.Background(), 1, usbip.DirIn, nil)
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelIdle()
+	got := k.HandleTransfer(idleCtx, 1, usbip.DirIn, nil)
 	var idle InputState
 	if string(got) != string(idle.BuildReport()) {
 		t.Fatalf("idle report = %v, want %v", got, idle.BuildReport())
@@ -62,6 +64,35 @@ func TestHandleTransferReturnsCurrentWhenContextCanceled(t *testing.T) {
 	got := k.HandleTransfer(ctx, 1, usbip.DirIn, nil)
 	if string(got) != string(press.BuildReport()) {
 		t.Fatal("canceled USB poll did not return the current key state")
+	}
+}
+
+func TestHandleTransferWakesOnKeyWithoutKeepAlive(t *testing.T) {
+	k, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	prime, cancelPrime := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	k.HandleTransfer(prime, 1, usbip.DirIn, nil)
+	cancelPrime()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan []byte, 1)
+	go func() {
+		done <- k.HandleTransfer(ctx, 1, usbip.DirIn, nil)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	want := PressKey(KeyA)
+	k.UpdateInputState(want)
+
+	select {
+	case got := <-done:
+		if string(got) != string(want.BuildReport()) {
+			t.Fatalf("report = %v, want %v", got, want.BuildReport())
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("IN did not complete when a key was set")
 	}
 }
 

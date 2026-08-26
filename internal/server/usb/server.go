@@ -185,6 +185,13 @@ const (
 
 	// Error codes
 	errConnReset = -104 // -ECONNRESET
+
+	// interruptINKeepAlive is how long an interrupt IN URB may wait for a
+	// new HID report before completing with the current state. bInterval
+	// (5 ms) is the floor between completions; this hold is the idle
+	// keep-alive so USB/IP does not shuttle empty keyboard/mouse reports
+	// at 200 Hz.
+	interruptINKeepAlive = time.Second
 )
 
 type Server struct {
@@ -640,6 +647,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 
 	var respMu sync.Mutex
 	lastInResp := map[uint32][]byte{}
+	inPacer := newInterruptPacer()
 
 	var outPayloadScratch []byte
 
@@ -739,11 +747,23 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 
 			go func(seq, ep, dir uint32) {
 				defer urbCancel()
+				defer func() {
+					pendingMu.Lock()
+					delete(pending, seq)
+					pendingMu.Unlock()
+				}()
+
+				epMu := inPacer.acquire(ep)
+				defer epMu.Unlock()
+				if !inPacer.wait(urbCtx, ep, interval) {
+					return
+				}
+
 				var respData []byte
 				for {
 					attemptCtx, attemptCancel := urbCtx, context.CancelFunc(func() {})
 					if interval > 0 {
-						attemptCtx, attemptCancel = context.WithTimeout(urbCtx, interval)
+						attemptCtx, attemptCancel = context.WithTimeout(urbCtx, interruptINKeepAlive)
 					}
 					respData = s.processSubmit(attemptCtx, dev, ep, dir, nil, nil)
 					expired := respData == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
@@ -772,10 +792,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 					break
 				}
 
-				pendingMu.Lock()
-				delete(pending, seq)
-				pendingMu.Unlock()
-
+				inPacer.done(ep, interval)
 				if err := writeRet(seq, uint32(len(respData)), respData, true); err != nil {
 					if isClientDisconnect(err) {
 						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
