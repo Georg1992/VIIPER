@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	streamPollAck     byte          = 0x80
-	usbPollAckTimeout               = 500 * time.Millisecond
+	streamPollAck     byte = 0x80
+	usbPollAckTimeout      = 500 * time.Millisecond
 )
 
 func init() {
@@ -51,7 +51,11 @@ func (h *handler) StreamHandler() api.StreamHandlerFunc {
 			}
 			gen := mdev.UpdateInputState(state)
 			if err := mdev.WaitPolled(gen, usbPollAckTimeout); err != nil {
-				return err
+				// The host stopped IN-polling (USB suspend, unlink stall).
+				// Keep the stream: closing it leaves tools "on" with a dead
+				// HID path until the user restarts VIIPER.
+				logger.Warn("mouse usb poll timeout, keeping stream", "error", err)
+				continue
 			}
 			if _, err := conn.Write([]byte{streamPollAck}); err != nil {
 				return fmt.Errorf("write poll ack: %w", err)
